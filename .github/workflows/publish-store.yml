@@ -1,0 +1,88 @@
+name: Publish Pocket Keeper download links
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: pocket-keeper-store-release
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      ready: ${{ steps.apple.outputs.ready }}
+    steps:
+      - name: Verify the downloadable Apple listing
+        id: apple
+        shell: python
+        run: |
+          import json, os, datetime, urllib.request
+          with urllib.request.urlopen('https://itunes.apple.com/lookup?id=6851411718&country=us', timeout=25) as res:
+              rows = json.load(res)['results']
+          if not rows:
+              print('Apple has not yet made the app public.')
+              exit(0)
+          app, = rows
+          assert app['trackId'] == 6851411718 and app['kind'] == 'software'
+          assert app['bundleId'] == 'com.keepitprototype.local.capture'
+          assert app['trackName'].startswith('Pocket Keeper')
+          release = datetime.datetime.fromisoformat(app['releaseDate'].replace('Z', '+00:00'))
+          if release > datetime.datetime.now(datetime.timezone.utc):
+              print('Pre-order. Waiting for release.')
+              exit(0)
+          with urllib.request.urlopen('https://apps.apple.com/us/app/id6851411718', timeout=25) as listing:
+              assert listing.status == 200 and listing.url.startswith('https://apps.apple.com/')
+              assert b'Pocket Keeper' in listing.read()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              print('ready=true', file=out)
+  publish:
+    needs: check
+    if: needs.check.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - name: Activate the five pages and request a Pages rebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(cat CNAME)" = mypocketkeeper.com
+          if ! grep -q 'app-id=6851411718' index.html; then
+            git apply --check .github/store.patch
+            git apply --index .github/store.patch
+            git -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m 'Enable Pocket Keeper downloads on the App Store'
+            git push origin HEAD:main
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds"
+      - name: Verify public links
+        run: |
+          set -euo pipefail
+          for attempt in {1..24}; do
+            if curl -fsSL --max-time 12 https://mypocketkeeper.com/ -o /tmp/keeper.html && grep -q 'app-id=6851411718' /tmp/keeper.html; then
+              for page in '' receipt-scanner/ business-card-scanner/ warranty-organizer/ travel-organizer/; do
+                curl -fsSL --max-time 15 "https://mypocketkeeper.com/$page" -o /tmp/keeper.html
+                grep -q 'href="https://apps.apple.com/app/id6851411718"' /tmp/keeper.html
+              done
+              exit 0
+            fi
+            sleep 12
+          done
+          exit 1
+  finish:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Stop this release check after successful publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/publish-store.yml/disable"
