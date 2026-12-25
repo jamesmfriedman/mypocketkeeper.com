@@ -1,0 +1,47 @@
+name: Verify the live domain and enforce HTTPS
+on: workflow_dispatch
+permissions: {}
+concurrency:
+  group: verify-keeper-domain
+  cancel-in-progress: false
+jobs:
+  verify:
+    timeout-minutes: 70
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+    steps:
+      - name: Wait for both hosts and the correct site
+        run: |
+          set -eu
+          for attempt in {1..120}; do
+            if curl -fsSL --connect-timeout 5 --max-time 10 https://www.mypocketkeeper.com/ -o /tmp/keeper.html &&
+               grep -q 'Pocket Keeper' /tmp/keeper.html &&
+               curl -fsS --connect-timeout 5 --max-time 10 https://mypocketkeeper.com/ -o /tmp/keeper.html &&
+               grep -q 'Pocket Keeper' /tmp/keeper.html; then
+              exit 0
+            fi
+            echo "Waiting for GitHub Pages DNS and TLS ($attempt)"
+            sleep 30
+          done
+          exit 1
+      - name: Verify every public page
+        run: |
+          set -eu
+          for path in privacy/ terms/ support/ business-card-scanner/ receipt-scanner/ travel-organizer/ warranty-organizer/; do
+            curl -fsS --retry 3 --max-time 15 "https://mypocketkeeper.com/$path" -o /tmp/keeper.html
+            grep -q "https://mypocketkeeper.com/$path" /tmp/keeper.html
+            grep -q 'Pocket Keeper' /tmp/keeper.html
+            echo "Verified /$path"
+          done
+      - name: Enable HTTPS after certificate validation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          page="repos/$GITHUB_REPOSITORY/pages"
+          test "$(gh api "$page" --jq .cname)" = mypocketkeeper.com
+          if [ "$(gh api "$page" --jq .https_enforced)" != true ]; then
+            gh api -X PUT "$page" -F https_enforced=true
+          fi
+          test "$(gh api "$page" --jq .https_enforced)" = true
